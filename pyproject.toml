@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toonbi"
+version = "0.5.0"
+description = "toonbi — Naver Webtoon CLI/TUI: terminal posters, chapter browser, and downloader"
+requires-python = ">=3.9"
+dependencies = ["rich>=13.0", "pillow>=9.0", "textual>=0.60"]
+
+[project.scripts]
+wt = "toonbi.cli:main"
+
+[tool.setuptools]
+packages = ["toonbi"]
