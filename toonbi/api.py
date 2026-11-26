@@ -53,11 +53,6 @@ def config_dir() -> Path:
     return Path(base) / "toonbi"
 
 
-def legacy_config_path() -> Path:
-    """Pre-rename location, kept so old settings survive the toonbi rename."""
-    return config_dir().with_name("webtoon") / "config.json"
-
-
 def config_path() -> Path:
     return config_dir() / "config.json"
 

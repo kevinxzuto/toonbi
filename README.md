@@ -465,13 +465,8 @@ Stored in `~/.config/toonbi/config.json` (or `$XDG_CONFIG_HOME`):
 Chapter thumbnails use at least 12 columns unless `--thumb-width` is passed
 explicitly; the default of 8 applies to title thumbnails in `search` and `list`.
 
-Priority for the cookie: **CLI flag** > **environment** (`TOONBI_COOKIE`,
-fallback `WEBTOON_COOKIE`) > **config**. For the other keys: **CLI flag** >
-**config** > built-in default.
-
-If you used the old `webtoon-cli`, `~/.config/webtoon/config.json` is copied to
-the new location once on first run. The old cache is not moved; it is rebuilt on
-demand.
+Priority: **CLI flag** > **environment** (`TOONBI_COOKIE`) > **config**. For the
+other keys: **CLI flag** > **config** > built-in default.
 
 ---
 
@@ -563,19 +558,6 @@ WEBTOON_LIVE=1 .venv/bin/python -m unittest tests.test_live -v    # +3 live test
 
 Unit tests never touch the network (HTTP is faked). Live tests call Naver for
 real and only run when `WEBTOON_LIVE=1`.
-
----
-
-## Legacy script
-
-`naver_dl.py` is kept for compatibility and forwards to `wt download`:
-
-```bash
-.venv/bin/python naver_dl.py 183559 --eps 1-3 --out out
-```
-
-Run with a system `python3` that lacks the dependencies, it prints install
-instructions instead of a traceback.
 
 ---
 

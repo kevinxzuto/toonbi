@@ -34,7 +34,6 @@ from .api import (
     PaidEpisode,
     cache_dir,
     config_path,
-    legacy_config_path,
 )
 from .download import download_episode, episode_path
 from .models import DAY_ALIASES, DAYS, GENRE_LABELS, GENRES, Episode
@@ -76,14 +75,6 @@ GLOBAL_ATTRS = [
 def load_config() -> Dict[str, Any]:
     cfg = dict(CONFIG_DEFAULTS)
     path = config_path()
-    if not path.exists():
-        legacy = legacy_config_path()
-        if legacy.exists():
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(legacy.read_text("utf-8"), "utf-8")
-            except OSError:
-                pass
     try:
         raw = json.loads(path.read_text("utf-8"))
         if isinstance(raw, dict):
@@ -830,7 +821,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         width=None if sys.stdout.isatty() else 160,
     )
 
-    cookie = args.cookie or os.environ.get("TOONBI_COOKIE") or os.environ.get("WEBTOON_COOKIE") or cfg.get("cookie") or ""
+    cookie = args.cookie or os.environ.get("TOONBI_COOKIE") or cfg.get("cookie") or ""
     api = NaverComic(
         cookie=cookie,
         cache=not bool(args.no_cache),
