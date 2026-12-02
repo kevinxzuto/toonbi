@@ -1,0 +1,85 @@
+name: release
+
+# Push a tag like v0.5.0 (must match toonbi.__version__) to build and publish.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {os: ubuntu-latest, target: linux-x64}
+          - {os: macos-latest, target: macos-arm64}
+          - {os: macos-15-intel, target: macos-x64}
+          - {os: windows-latest, target: windows-x64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install . pyinstaller
+
+      - name: Tag matches package version
+        shell: python
+        run: |
+          import os, sys
+          from toonbi import __version__
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{__version__}":
+              sys.exit(f"tag {tag} != v{__version__}")
+
+      - name: Test
+        run: python -m unittest discover -s tests
+
+      # textual/rich import widgets and unicode tables dynamically; PyInstaller can't see them.
+      - name: Build
+        shell: python
+        run: |
+          import pathlib, PyInstaller.__main__ as pi
+          pathlib.Path("entry.py").write_text("from toonbi.cli import main\nraise SystemExit(main())\n")
+          pi.run(["entry.py", "--onefile", "--name", "wt", "--clean",
+                  "--collect-submodules", "textual", "--collect-data", "textual",
+                  "--collect-submodules", "rich"])
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          ./dist/wt --help
+          ./dist/wt cache path
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        run: tar -czf "toonbi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist wt
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive dist/wt.exe "toonbi-${{ github.ref_name }}-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: toonbi-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: cd assets && sha256sum * > SHA256SUMS
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
