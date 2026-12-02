@@ -9,7 +9,7 @@ import webbrowser
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, NoReturn, Optional, Sequence
 
 from rich.console import Console
 from rich.progress import (
@@ -796,10 +796,26 @@ def cmd_cache(args: argparse.Namespace, ctx: Ctx) -> int:
 # ------------------------------------------------------------------------ main
 
 
+class _GlobalArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # This pass runs before command dispatch. Argparse errors can include
+        # raw values (even in option names); never echo them in this pass.
+        super().error("invalid global option; see `wt --help` for usage")
+
+
 def _merge_globals(args: argparse.Namespace, gargs: argparse.Namespace) -> None:
     for name in GLOBAL_ATTRS:
         if getattr(args, name, None) is None:
             setattr(args, name, getattr(gargs, name, None))
+
+
+DOCTOR_ADVICE = {
+    "dns": "Check DNS resolution for this host.",
+    "tls": "Check your system clock and trusted CA certificates; keep TLS verification enabled.",
+    "timeout": "Check your connection and try again.",
+    "rate-limited": "Wait before trying again.",
+}
+DOCTOR_DEFAULT_ADVICE = "Check your connection or proxy settings, or share this diagnostic summary."
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -810,7 +826,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
-    gparser = argparse.ArgumentParser(add_help=False)
+    gparser = _GlobalArgumentParser(prog="wt", add_help=False)
     add_global_args(gparser)
     gargs, rest = gparser.parse_known_args(argv)
 
@@ -831,6 +847,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 130
         for check in checks:
             print(check)
+            if check.category not in ("ok", "blocked by episode page"):
+                advice = DOCTOR_ADVICE.get(check.category, DOCTOR_DEFAULT_ADVICE)
+                print(f"  Next step: {advice}")
         return 0 if all(check.category == "ok" for check in checks) else 1
 
     if not getattr(args, "func", None):

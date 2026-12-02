@@ -1,8 +1,11 @@
 """Deterministic CLI probes using the real urllib request/response path."""
 import io
 import os
+import socket
+import ssl
 import threading
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from email.message import Message
 from typing import Optional
@@ -81,6 +84,29 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("image CDN | image-comic.pstatic.net | ok | HTTP 206", output)
         self.assertEqual(len(requests), 3)
         self.assertEqual(bodies[-1].bytes_read, 32)
+        self.assertNotIn("Next step", output)
+
+    def test_failed_probe_suggests_a_safe_step_for_each_category(self):
+        marker = "https://example.test/?token=private-value"
+        cases = (
+            (socket.gaierror(socket.EAI_AGAIN, marker), "dns", "Check DNS resolution"),
+            (ssl.SSLError(marker), "tls", "Check your system clock and trusted CA certificates"),
+            (TimeoutError(marker), "timeout", "Check your connection and try again"),
+            (urllib.error.HTTPError(marker, 429, marker, Message(), None),
+             "rate-limited | HTTP 429", "Wait before trying again"),
+            (ConnectionResetError(marker), "connection", "Check your connection or proxy settings"),
+        )
+        for error, category, advice in cases:
+            with self.subTest(category=category):
+                if not isinstance(error, urllib.error.HTTPError):
+                    error = urllib.error.URLError(error)
+                status, output, _, _ = self.run_probe(metadata=error)
+                self.assertEqual(status, 1)
+                self.assertIn(f"metadata API | comic.naver.com | {category}", output)
+                hints = [line for line in output.splitlines() if line.strip().startswith("Next step:")]
+                self.assertEqual(len(hints), 1)
+                self.assertIn(advice, hints[0])
+                self.assertNotIn("cookie", output.lower())
 
     def test_api_rate_limit_does_not_block_cdn(self):
         status, output, requests, _ = self.run_probe(metadata=(429, b""))
@@ -178,3 +204,37 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, 2)
         self.assertNotIn("private-value", errors.getvalue())
         request.assert_not_called()
+
+    def test_doctor_rejects_bad_global_options_without_echoing_values(self):
+        marker = "https://example.test/?token=private-value"
+        cases = (
+            ["doctor", "--thumb-width", marker],
+            ["--thumb-width", marker, "doctor"],
+            ["doctor", f"--image-mode={marker}"],
+            ["--image-style", marker, "doctor"],
+            ["doctor", f"--verbose={marker}"],
+            ["doctor", f"--no={marker}"],
+            ["doctor", "--thumb-width"],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                errors = io.StringIO()
+                output = io.StringIO()
+                with patch("urllib.request.OpenerDirector.open") as request, \
+                     patch("toonbi.cli.load_config", side_effect=AssertionError("read config")), \
+                     redirect_stderr(errors), redirect_stdout(output):
+                    with self.assertRaises(SystemExit) as caught:
+                        main(argv)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("error:", errors.getvalue())
+                self.assertNotIn("private-value", errors.getvalue())
+                self.assertNotIn("https://", errors.getvalue())
+                self.assertEqual(output.getvalue(), "")
+                request.assert_not_called()
+
+    def test_subcommand_specific_argument_errors_still_report_the_cause(self):
+        errors = io.StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
+            main(["search", "doctor", "--limit", "not-an-int"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("argument --limit: invalid int value: 'not-an-int'", errors.getvalue())

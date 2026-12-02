@@ -240,9 +240,14 @@ flags or config.
 
 Run `wt doctor` when a browse, chapter, or download request fails. It prints
 one line per stage with the hostname, result category, and HTTP status when
-available. You can share this output: it contains no request URLs, response
-bodies, cookies, or proxy credentials. Exit status is `0` only if all checks
-pass, and `1` if any check fails or is blocked.
+available. Failed checks also suggest a next step: check DNS resolution, check
+the system clock and trusted CA certificates, check the connection and retry,
+or wait after an HTTP `429`. For other failures, check your connection or
+proxy settings, or share the diagnostic summary. A blocked check points to the
+failed stage that prevented it from running. You can share this output: it
+contains no request URLs, response bodies, cookies, or proxy credentials.
+Exit status is `0` only if all checks pass, `1` if any check fails or is
+blocked, and `2` for invalid arguments.
 
 Doctor checks title metadata and the free episode page for the fixed sample
 `183559/1`. It checks the episode page even if the metadata API fails. The
