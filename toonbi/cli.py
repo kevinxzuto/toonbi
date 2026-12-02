@@ -221,6 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  wt download 183559 --eps 1-10 --format cbz\n"
             "  wt download '신의 탑' --latest 3 --out ~/comics\n"
             "  wt tui\n"
+            "  wt doctor\n"
         ),
     )
     p.add_argument("--version", action="version", version=f"toonbi {__version__} (wt)")
@@ -305,6 +306,8 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--out", help="download directory (default: config or out)")
     t.add_argument("--workers", type=int, help="parallel image downloads (default: 8)")
     t.set_defaults(func=cmd_tui)
+
+    sub.add_parser("doctor", help="check anonymous Naver API and image CDN access")
 
     return p
 
@@ -812,8 +815,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     gargs, rest = gparser.parse_known_args(argv)
 
     parser = build_parser()
+    if rest[:1] == ["doctor"] and rest[1:] not in ([], ["-h"], ["--help"]):
+        # argparse normally echoes rejected values, which could include a signed URL.
+        parser.error("doctor does not accept a target or additional arguments")
     args = parser.parse_args(rest)
     _merge_globals(args, gargs)
+
+    if args.command == "doctor":
+        # Run before loading config, cookies, or the downloader cache.
+        from .doctor import run_doctor
+
+        try:
+            checks = run_doctor()
+        except KeyboardInterrupt:
+            return 130
+        for check in checks:
+            print(check)
+        return 0 if all(check.category == "ok" for check in checks) else 1
 
     if not getattr(args, "func", None):
         parser.print_help()

@@ -1,15 +1,20 @@
 """Headless smoke tests for the Textual TUI (no network)."""
 import io
+import socket
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from email.message import Message
+from urllib.error import HTTPError, URLError
+from unittest.mock import patch
 
 from PIL import Image
-from textual.widgets import DataTable, Input
+from textual.widgets import DataTable, Input, TextArea
 
 from rich.text import Text
 
+from toonbi.api import NaverComic
 from toonbi.models import Episode, Webtoon
 from toonbi.tui import (
     SPINNER_FRAMES,
@@ -112,6 +117,111 @@ class GatedAPI(FakeAPI):
 
 
 class TuiTest(unittest.IsolatedAsyncioTestCase):
+    async def test_browse_network_failure_has_safe_details(self):
+        app = WebtoonApp(NaverComic(cache=False, retries=1), image_mode="none")
+        error = URLError(socket.gaierror("https://private-value@example.test/?secret=private-value"))
+        with patch("urllib.request.urlopen", side_effect=error):
+            async with app.run_test(size=(100, 30)) as pilot:
+                await app.workers.wait_for_complete()
+                status = str(app.query_one("#status", Loading).content)
+                self.assertIn("Browse: metadata API | comic.naver.com | dns", status)
+                self.assertIn("wt doctor", status)
+                self.assertNotIn("private-value", status)
+                await pilot.press("f2")
+                details = app.screen.query_one("#network-details", TextArea)
+                self.assertTrue(details.read_only)
+                self.assertIn("Browse: metadata API | comic.naver.com | dns", details.text)
+                self.assertNotIn("private-value", details.text)
+                details.select_all()
+                await pilot.press("ctrl+c")
+                self.assertEqual(app.clipboard, details.text)
+
+    async def test_episode_network_failure_has_safe_details(self):
+        api = FakeAPI()
+        app = WebtoonApp(api, image_mode="none")
+        real_api = NaverComic(cache=False, retries=1)
+        error = URLError(TimeoutError("private-value"))
+        with patch.object(api, "episodes", real_api.episodes), patch("urllib.request.urlopen", side_effect=error):
+            async with app.run_test(size=(100, 30)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                status = str(app.screen.query_one("#epstatus", Loading).content)
+                self.assertIn("Episodes: metadata API | comic.naver.com | timeout", status)
+                await pilot.press("f2")
+                details = app.screen.query_one("#network-details", TextArea)
+                self.assertIn("wt doctor", details.text)
+                self.assertNotIn("private-value", details.text)
+
+    async def test_poster_and_episode_thumbnail_report_network_errors(self):
+        api = FakeAPI()
+        real_api = NaverComic(cache=False, retries=1)
+        error = URLError(ConnectionResetError("private-value"))
+        app = WebtoonApp(api, image_mode="256")
+        with patch.object(api, "image", real_api.image), patch("urllib.request.urlopen", side_effect=error):
+            async with app.run_test(size=(100, 30)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                await app.workers.wait_for_complete()
+                poster = str(app.query_one("#poster", Loading).content)
+                self.assertIn("Browse poster: image CDN | example.test | connection", poster)
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                await app.workers.wait_for_complete()
+                thumb = str(app.screen.query_one("#epthumb", Loading).content)
+                self.assertIn("Episode thumbnail: image CDN | example.test | connection", thumb)
+                await pilot.press("f2")
+                details = app.screen.query_one("#network-details", TextArea)
+                self.assertIn("wt doctor", details.text)
+                self.assertNotIn("private-value", details.text)
+
+    async def test_single_and_batch_download_show_safe_cdn_failure(self):
+        api = FakeAPI()
+        real_api = NaverComic(cache=False)
+        error = URLError(ConnectionResetError("private-value"))
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(api, "fetch_image", real_api.fetch_image), \
+             patch("urllib.request.urlopen", side_effect=error), patch("toonbi.api.time.sleep"):
+            app = WebtoonApp(api, image_mode="none", out=tmp)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.press("d")
+                await app.workers.wait_for_complete()
+                await pilot.press("f2")
+                details = app.screen.query_one("#network-details", TextArea)
+                self.assertIn("Download: image CDN | example.test | connection", details.text)
+                self.assertNotIn("private-value", details.text)
+                await pilot.press("escape", "a", "y")
+                await app.workers.wait_for_complete()
+                await pilot.press("f2")
+                details = app.screen.query_one("#network-details", TextArea)
+                self.assertIn("Batch download: image CDN | example.test | connection", details.text)
+                self.assertIn("wt doctor", details.text)
+
+    async def test_download_page_http_denial_is_still_reported_when_skipped(self):
+        api = FakeAPI()
+        real_api = NaverComic(cache=False)
+        error = HTTPError("https://comic.naver.com/?signature=private-value", 403,
+                          "private-value", Message(), io.BytesIO())
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(api, "episode_images", real_api.episode_images), \
+             patch("urllib.request.urlopen", side_effect=error):
+            app = WebtoonApp(api, image_mode="none", out=tmp)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.press("d")
+                await app.workers.wait_for_complete()
+                await pilot.press("f2")
+                details = app.screen.query_one("#network-details", TextArea)
+                self.assertIn("Download: episode page | comic.naver.com | http | HTTP 403", details.text)
+                self.assertNotIn("private-value", details.text)
+                self.assertFalse(list(Path(tmp).iterdir()))
+
     async def test_spinner_while_list_loads(self):
         api = GatedAPI()
         app = WebtoonApp(api=api, image_mode="none")

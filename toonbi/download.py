@@ -12,6 +12,7 @@ from typing import Dict, List, Sequence
 from urllib.parse import urlparse
 
 from .api import EpisodeUnavailable, LoginRequired, NaverComic, PaidEpisode
+from .diagnostics import Diagnostic, hostname
 from .models import Episode, Webtoon
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
@@ -62,10 +63,8 @@ def download_images(
                     progress.advance(task)
             return path
         data = api.fetch_image(url)
-        if not data:
-            raise EpisodeUnavailable(f"empty image: {url}")
-        if data[:1] in (b"<", b"{"):
-            raise EpisodeUnavailable(f"unexpected response for image: {url}")
+        if not data or data[:1] in (b"<", b"{"):
+            raise EpisodeUnavailable(diagnostic=Diagnostic("image CDN", hostname(url), "invalid-image"))
         _write_atomic(path, data)
         if progress and task is not None:
             with lock:
@@ -182,6 +181,8 @@ def download_episode(
         return result
     except LoginRequired as exc:
         result["reason"] = str(exc)
+        if exc.diagnostic is not None:
+            result["network_diagnostic"] = str(exc.diagnostic)
         return result
     except EpisodeUnavailable as exc:
         result["reason"] = str(exc)

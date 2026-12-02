@@ -14,9 +14,9 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Resize
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DataTable, Footer, Header, Input, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, Static, TextArea
 
-from .api import NaverComic
+from .api import NaverComic, NaverError
 from .download import download_episode
 from .models import Episode, Webtoon
 from .render import format_count, format_rating, render_image
@@ -177,6 +177,22 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(True)
 
 
+class NetworkDetailsScreen(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, message: str):
+        super().__init__()
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="network-dialog"):
+            yield Static("Network details · select text to copy · Esc to close")
+            yield TextArea(self.message, read_only=True, id="network-details")
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
 class PosterScreen(Screen):
     """Full-width poster/thumbnail view (scroll down for the rest)."""
 
@@ -219,8 +235,13 @@ class PosterScreen(Screen):
                 style=self.app.image_style,
             )
         except Exception as exc:
-            art = Text(f"failed to load poster: {exc}", style="red")
+            self.app.call_from_thread(self._load_failed, exc)
+            return
         self.app.call_from_thread(self._set, art)
+
+    def _load_failed(self, error: Exception) -> None:
+        if self.is_mounted:
+            self._set(Text(self.app.error_message("Poster", error), style="red"))
 
     def _set(self, art: Text) -> None:
         if self.is_mounted:
@@ -286,14 +307,15 @@ class EpisodeScreen(Screen):
         try:
             episodes = self.app.api.episodes(self.webtoon.title_id)
         except Exception as exc:
-            self.app.call_from_thread(self._fail, str(exc))
+            self.app.call_from_thread(self._fail, exc)
             return
         episodes.reverse()
         self.app.call_from_thread(self._fill, episodes)
 
-    def _fail(self, message: str) -> None:
+    def _fail(self, error: Exception) -> None:
         if not self.is_mounted:
             return
+        message = self.app.error_message("Episodes", error)
         self.query_one("#epthumb", Loading).stop()
         self.query_one("#epmeta", Static).update(Text(message, style="red"))
         self.query_one("#epstatus", Loading).show(Text(message, style="red"))
@@ -341,10 +363,10 @@ class EpisodeScreen(Screen):
         self.query_one("#epmeta", Static).update(meta)
 
         thumb = self.query_one("#epthumb", Loading)
+        self._seq += 1
         if self.app.image_mode == "none" or not episode.thumbnail:
             thumb.stop()
             return
-        self._seq += 1
         seq = self._seq
         thumb.start(f"loading #{episode.no}")
         self._load_thumb(episode.thumbnail, seq)
@@ -359,9 +381,18 @@ class EpisodeScreen(Screen):
                 max_height=10,
                 style=self.app.image_style,
             )
+        except NaverError as exc:
+            self.app.call_from_thread(self._thumb_failed, exc, seq)
+            return
         except Exception:
             art = Text("")
         self.app.call_from_thread(self._set_thumb, art, seq)
+
+    def _thumb_failed(self, error: NaverError, seq: int) -> None:
+        if self.is_mounted and seq == self._seq:
+            message = self.app.error_message("Episode thumbnail", error)
+            self._set_thumb(Text(message, style="red"), seq)
+            self.app.notify(message, severity="error")
 
     def _set_thumb(self, art: Text, seq: int) -> None:
         if not self.is_mounted:
@@ -411,15 +442,25 @@ class EpisodeScreen(Screen):
                 workers=self.app.download_workers,
             )
         except Exception as exc:
-            self.app.call_from_thread(self.app.notify, f"#{episode.no} failed: {exc}", severity="error")
+            self.app.call_from_thread(self._download_failed, episode.no, exc)
         else:
-            status = str(result.get("status"))
-            reason = result.get("reason") or ""
-            message = f"#{episode.no} {status}" + (f" — {reason}" if reason else "")
-            severity = "error" if status == "failed" else "information"
-            self.app.call_from_thread(self.app.notify, message, severity=severity)
+            self.app.call_from_thread(self._download_result, episode.no, result)
         finally:
             self.app.call_from_thread(self._finish_download, episode.no)
+
+    def _download_failed(self, no: int, error: Exception) -> None:
+        message = self.app.error_message("Download", error)
+        self.app.notify(f"#{no} failed: {message}", severity="error")
+
+    def _download_result(self, no: int, result: dict) -> None:
+        status = str(result.get("status"))
+        diagnosis = result.get("network_diagnostic")
+        reason = result.get("reason")
+        if diagnosis:
+            reason = self.app.remember_network_error("Download", diagnosis)
+        message = f"#{no} {status}" + (f" — {reason}" if reason else "")
+        severity = "error" if diagnosis or status == "failed" else "information"
+        self.app.notify(message, severity=severity)
 
     def _finish_download(self, no: int) -> None:
         self._downloading.discard(no)
@@ -455,6 +496,7 @@ class EpisodeScreen(Screen):
     def _download_many(self, episodes: List[Episode]) -> None:
         counts: dict = {}
         total = len(episodes)
+        last_diagnosis: Optional[str] = None
         try:
             for index, episode in enumerate(episodes, 1):
                 self.app.call_from_thread(self._batch_progress, index, total, episode)
@@ -468,11 +510,15 @@ class EpisodeScreen(Screen):
                         workers=self.app.download_workers,
                     )
                 except Exception as exc:
-                    result = {"status": "failed", "reason": str(exc)}
+                    result = {"status": "failed"}
+                    if isinstance(exc, NaverError) and exc.diagnostic is not None:
+                        last_diagnosis = str(exc.diagnostic)
+                if result.get("network_diagnostic"):
+                    last_diagnosis = str(result["network_diagnostic"])
                 status = str(result.get("status") or "failed")
                 counts[status] = counts.get(status, 0) + 1
         finally:
-            self.app.call_from_thread(self._batch_done, counts)
+            self.app.call_from_thread(self._batch_done, counts, last_diagnosis)
 
     def _batch_progress(self, index: int, total: int, episode: Episode) -> None:
         if not self.is_mounted:
@@ -485,8 +531,11 @@ class EpisodeScreen(Screen):
             f"  [dim]#{episode.no} {episode.subtitle or ''}[/]"
         )
 
-    def _batch_done(self, counts: dict) -> None:
+    def _batch_done(self, counts: dict, diagnosis: Optional[str]) -> None:
         self._batch_running = False
+        if diagnosis:
+            message = self.app.remember_network_error("Batch download", diagnosis)
+            self.app.notify(message, severity="error")
         if not self.is_mounted:
             return
         self.query_one("#eptitle", Static).update(
@@ -605,6 +654,20 @@ class WebtoonApp(App):
     #confirmbuttons Button {
         margin-left: 2;
     }
+    NetworkDetailsScreen {
+        align: center middle;
+    }
+    #network-dialog {
+        width: 70;
+        max-width: 95%;
+        height: auto;
+        padding: 1 2;
+        border: thick $primary;
+        background: $surface;
+    }
+    #network-details {
+        height: 8;
+    }
     PosterScreen #postertitle {
         height: 1;
         padding: 0 2;
@@ -638,6 +701,7 @@ class WebtoonApp(App):
         Binding("enter", "open_toon", "Episodes"),
         Binding("p", "poster", "Poster"),
         Binding("o", "open_browser", "Browser", show=False),
+        Binding("f2", "network_details", "Network details"),
         Binding("r", "reload", "Reload", show=False),
         Binding("escape", "blur", "", show=False),
     ]
@@ -663,6 +727,7 @@ class WebtoonApp(App):
         self.webtoons: List[Webtoon] = []
         self.image_mode = "none"
         self._seq = 0
+        self._last_network_error: Optional[str] = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -722,7 +787,7 @@ class WebtoonApp(App):
             else:
                 items = self.api.search(self.query_text, limit=30)
         except Exception as exc:
-            self.app.call_from_thread(self._fail, str(exc))
+            self.app.call_from_thread(self._fail, exc)
             return
         self.app.call_from_thread(self._populate, items)
 
@@ -762,10 +827,10 @@ class WebtoonApp(App):
     def show_webtoon(self, webtoon: Webtoon) -> None:
         self.query_one("#meta", Static).update(webtoon_meta(webtoon))
         poster = self.query_one("#poster", Loading)
+        self._seq += 1
         if self.image_mode == "none" or not webtoon.thumbnail:
             poster.stop()
             return
-        self._seq += 1
         seq = self._seq
         poster.start(f"loading poster · {webtoon.title}")
         self._load_poster(webtoon.thumbnail, seq)
@@ -779,24 +844,52 @@ class WebtoonApp(App):
                 self.image_mode,
                 style=self.image_style,
             )
+        except NaverError as exc:
+            self.call_from_thread(self._poster_failed, exc, seq)
+            return
         except Exception:
             art = Text("")
         self.app.call_from_thread(self._set_poster, art, seq)
+
+    def _poster_failed(self, error: NaverError, seq: int) -> None:
+        if seq == self._seq:
+            message = self.error_message("Browse poster", error)
+            self._set_poster(Text(message, style="red"), seq)
+            self.notify(message, severity="error")
 
     def _set_poster(self, art: Text, seq: int) -> None:
         if seq == self._seq:
             self.query_one("#poster", Loading).show(art)
 
-    def _fail(self, message: str) -> None:
+    def _fail(self, error: Exception) -> None:
+        message = self.error_message("Browse", error)
         self._clear_side(Text(message, style="red"))
         self.query_one("#status", Loading).show(Text(message, style="red"))
         self.notify(message, severity="error")
 
     def _clear_side(self, message: Text) -> None:
+        self._seq += 1
         self.query_one("#poster", Loading).stop()
         self.query_one("#meta", Static).update(message)
 
     # -------------------------------------------------------------- actions
+
+    def remember_network_error(self, operation: str, diagnosis: str) -> str:
+        self._last_network_error = f"{operation}: {diagnosis}\nRun wt doctor for a connection check."
+        return f"{operation}: {diagnosis}. Run wt doctor (F2 for details)."
+
+    def error_message(self, operation: str, error: Exception) -> str:
+        if isinstance(error, NaverError):
+            if error.diagnostic is not None:
+                return self.remember_network_error(operation, str(error.diagnostic))
+            return f"{operation}: {error}"
+        return f"{operation} failed."
+
+    def action_network_details(self) -> None:
+        if self._last_network_error is not None:
+            self.push_screen(NetworkDetailsScreen(self._last_network_error))
+        else:
+            self.notify("No network failure recorded. Run wt doctor for a connection check.")
 
     def _update_mode_label(self) -> None:
         if self.mode == "daily":

@@ -83,6 +83,7 @@ wt download 183559 --eps 1-10     # download chapters 1–10 into out/183559/
 | `wt open <ref> [no]` | open in the browser |
 | `wt config` | show or change defaults |
 | `wt cache` | show size or clear the cache |
+| `wt doctor` | diagnose anonymous Naver API and image CDN access |
 
 Aliases: `s` (search), `ls` (list), `i` (info), `ep` (episodes), `dl` (download).
 
@@ -235,12 +236,39 @@ wt tui --no-image                # save bandwidth
 folders (`--format` is CLI-only), using the `out` and `workers` values from the
 flags or config.
 
+### doctor
+
+Run `wt doctor` when a browse, chapter, or download request fails. It prints
+one line per stage with the hostname, result category, and HTTP status when
+available. You can share this output: it contains no request URLs, response
+bodies, cookies, or proxy credentials. Exit status is `0` only if all checks
+pass, and `1` if any check fails or is blocked.
+
+Doctor checks title metadata and the free episode page for the fixed sample
+`183559/1`. It checks the episode page even if the metadata API fails. The
+first episode image is checked on `image-comic.pstatic.net` using only its
+first 32 bytes; if the page supplies no image URL, the CDN check is reported
+as blocked. Doctor uses at most one HTTPS request per stage, a five-second
+deadline per stage, and a 1 MiB limit for metadata and page bodies. It uses
+normal TLS verification and system proxy settings and does not follow
+redirects. It does not read toonbi configuration or its cache, send Naver
+cookies, or save images. It takes no target URL.
+
+The check covers that one public sample at the time it runs. It does not check
+account access, other episodes or CDN hosts, or whether a full download can
+finish. An HTTP `429` indicates rate limiting, not a request to log in.
+
 ---
 
 ## TUI keys
 
 Layout: title table on the left, poster and metadata on the right. The right
 panel is hidden automatically below 90 columns.
+
+Press `F2` to open the last network failure. Select the text and press `Ctrl+C`
+to copy it, or `Esc` to close. The details show the operation, stage, hostname,
+and failure category without URLs or raw errors. If terminal clipboard support
+is unavailable, run `wt doctor` for plain-text diagnostics.
 
 ### Title list
 

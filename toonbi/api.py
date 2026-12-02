@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import socket
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +13,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .diagnostics import Diagnostic, TRANSPORT_ERRORS, classify, hostname
 from .models import DAY_ALIASES, DAYS, GENRES, Episode, Webtoon
 
 BASE = "https://comic.naver.com"
@@ -25,6 +25,10 @@ USER_AGENT = (
 
 class NaverError(Exception):
     """Generic Naver API error."""
+
+    def __init__(self, message: str = "", *, diagnostic: Optional[Diagnostic] = None):
+        super().__init__(message or (str(diagnostic) if diagnostic is not None else ""))
+        self.diagnostic = diagnostic
 
 
 class NotFound(NaverError):
@@ -185,6 +189,7 @@ class NaverComic:
         cache: bool = True,
         retries: Optional[int] = None,
         with_url: bool = False,
+        stage: str = "metadata API",
     ):
         """Fetch a URL. Returns bytes, or (bytes, final_url) when with_url=True."""
         ttl = self.cache_ttl if ttl is None else ttl
@@ -196,7 +201,8 @@ class NaverComic:
                 return (hit, url) if with_url else hit
 
         attempts = self.retries if retries is None else retries
-        last: Optional[Exception] = None
+        host = hostname(url)
+        diagnostic = Diagnostic(stage, host, "connection")
         for attempt in range(attempts):
             try:
                 req = urllib.request.Request(url, headers=self._headers(referer))
@@ -212,28 +218,27 @@ class NaverComic:
                     time.sleep(self.delay)
                 return (data, final_url) if with_url else data
             except urllib.error.HTTPError as exc:
+                exc.close()
+                diagnostic = classify(stage, host, exc)
                 if exc.code == 404:
-                    raise NotFound(f"not found: {url}") from exc
+                    raise NotFound(diagnostic=diagnostic) from None
                 if exc.code in (401, 403):
-                    raise LoginRequired(
-                        f"access denied ({exc.code}); this title may require a login cookie"
-                    ) from exc
+                    raise LoginRequired(diagnostic=diagnostic) from None
                 if exc.code not in (408, 429) and exc.code < 500:
-                    raise NaverError(f"HTTP {exc.code} for {url}") from exc
-                last = exc
-            except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-                last = exc
+                    raise NaverError(diagnostic=diagnostic) from None
+            except TRANSPORT_ERRORS as exc:
+                diagnostic = classify(stage, host, exc)
             if attempt < attempts - 1:
                 time.sleep(0.8 * (2**attempt))
-        raise NaverError(f"request failed after {attempts} attempts: {url} ({last})")
+        raise NaverError(diagnostic=diagnostic)
 
     def _json(self, path: str, **kwargs: Any) -> Dict[str, Any]:
         url = path if path.startswith("http") else BASE + path
         raw = self._request(url, **kwargs)
         try:
             return json.loads(raw.decode("utf-8", "replace"))
-        except ValueError as exc:
-            raise NaverError(f"invalid JSON from {url}") from exc
+        except (ValueError, RecursionError):
+            raise NaverError(diagnostic=Diagnostic("metadata API", hostname(url), "invalid-metadata")) from None
 
     # -------------------------------------------------------------- discovery
 
@@ -341,6 +346,7 @@ class NaverComic:
             ttl=1800,
             cache=False,
             with_url=True,
+            stage="episode page",
         )
         html = raw.decode("utf-8", "replace")
         images = extract_images(html)
@@ -348,7 +354,7 @@ class NaverComic:
             return images
         if "/webtoon/detail" not in final_url:
             raise PaidEpisode(
-                f"episode {no} is paid/locked or needs login (redirected to {final_url})"
+                f"episode {no} is paid/locked or needs login (redirected)"
             )
         if re.search(r"(유료|충전|쿠키|대여)", html):
             raise PaidEpisode(f"episode {no} is paid/locked")
@@ -357,10 +363,10 @@ class NaverComic:
         raise EpisodeUnavailable(f"episode {no} has no images (login or region issue?)")
 
     def image(self, url: str, *, ttl: int = 86400) -> bytes:
-        return self._request(url, ttl=ttl, cache=True)
+        return self._request(url, ttl=ttl, cache=True, stage="image CDN")
 
     def fetch_image(self, url: str) -> bytes:
-        return self._request(url, cache=False, retries=3)
+        return self._request(url, cache=False, retries=3, stage="image CDN")
 
     # ---------------------------------------------------------------- resolve
 
