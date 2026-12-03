@@ -20,7 +20,7 @@ from .download import IMAGE_SUFFIXES, expected_paths
 
 MAX_VIEWER_BYTES = 4 * 1024 * 1024
 HAS_SAFE_WRITES = (verify.HAS_DIR_FD and hasattr(os, "O_DIRECTORY")
-                   and {os.rename, os.unlink, os.link} <= os.supports_dir_fd
+                   and {os.unlink, os.link} <= os.supports_dir_fd
                    and os.link in os.supports_follow_symlinks)
 DECODE_ERRORS = (OSError, ValueError, SyntaxError, OverflowError, IndexError, KeyError,
                  EOFError, NotImplementedError, struct.error, zlib.error)
@@ -63,18 +63,13 @@ def _open_title(out: Path, title_id: int):
 
 
 @dataclass(frozen=True)
-class Target:
-    number: int
-    name: str | None
-
-
-@dataclass(frozen=True)
 class Chapter:
     entry: verify.Entry
     identity: tuple[int, int]
     files: dict[str, tuple[int, ...]]
-    targets: list[Target]
-    healthy_bytes: int
+    missing: list[int]
+    corrupt: list[str]
+    existing_bytes: int
     healthy_pixels: int
 
 
@@ -110,17 +105,11 @@ def _image_pixels(data: bytes, remaining_pixels: int) -> int:
     return pixels
 
 
-def _looks_unsupported(data: bytes) -> bool:
-    # Recognize other Pillow formats by signature only; never decode them.
-    Image.init()
-    for fmt, (_, accept) in Image.OPEN.items():
-        if accept is not None and fmt not in verify.IMAGE_FORMATS:
-            try:
-                if accept(data[:16]):
-                    return True
-            except (IndexError, TypeError, ValueError, struct.error):
-                continue
-    return False
+def _has_supported_header(data: bytes) -> bool:
+    # Only positively identify supported formats after a decode failure. Do not
+    # open arbitrary Pillow plugins to distinguish unknown from unsupported.
+    return (data.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM"))
+            or (data.startswith(b"RIFF") and data[8:12] == b"WEBP"))
 
 
 def _scan(title: verify._Directory, entry: verify.Entry) -> Chapter:
@@ -129,12 +118,13 @@ def _scan(title: verify._Directory, entry: verify.Entry) -> Chapter:
     with title.child(entry.name) as directory:
         files = _inventory(directory, entry.pages)
         names = {int(name.split(".", 1)[0]): name for name in files}
-        targets = []
-        healthy_bytes = healthy_pixels = scanned_bytes = 0
+        missing = []
+        corrupt = []
+        healthy_pixels = scanned_bytes = 0
         for number in range(1, entry.pages + 1):
             name = names.get(number)
             if name is None:
-                targets.append(Target(number, None))
+                missing.append(number)
                 continue
             with directory.file(name) as (stream, size):
                 if (size > verify.MAX_IMAGE_BYTES or scanned_bytes + size > verify.MAX_CHAPTER_BYTES):
@@ -148,16 +138,15 @@ def _scan(title: verify._Directory, entry: verify.Entry) -> Chapter:
             except Image.DecompressionBombError:
                 raise RepairError("folder exceeds verification pixel limits") from None
             except DECODE_ERRORS:
-                if _looks_unsupported(data):
-                    raise RepairError("chapter contains unsupported image data") from None
-                targets.append(Target(number, name))
+                if not _has_supported_header(data):
+                    raise RepairError(f"page {name} contains unsupported image data or an unrecognized header") from None
+                corrupt.append(name)
             else:
-                healthy_bytes += size
                 healthy_pixels += pixels
         directory._check_path()
         if _inventory(directory, entry.pages) != files:
             raise RepairError("folder changed during the scan")
-        return Chapter(entry, _identity(directory), files, targets, healthy_bytes, healthy_pixels)
+        return Chapter(entry, _identity(directory), files, missing, corrupt, scanned_bytes, healthy_pixels)
 
 
 @dataclass(frozen=True)
@@ -220,19 +209,19 @@ def _apply(title: verify._Directory, manifest: tuple[int, ...], plan: Chapter,
             raise RepairError("upstream page names or order differ from the folder")
         _check_title(title, manifest)
         _unchanged(directory, plan, staged)
-        remaining_bytes = verify.MAX_CHAPTER_BYTES - plan.healthy_bytes
+        remaining_bytes = verify.MAX_CHAPTER_BYTES - plan.existing_bytes
         remaining_pixels = verify.MAX_CHAPTER_PIXELS - plan.healthy_pixels
         try:
-            for target in plan.targets:
+            for number in plan.missing:
                 limit = min(verify.MAX_IMAGE_BYTES, remaining_bytes)
-                data = api.fetch_image(urls[target.number - 1], max_bytes=limit)
+                data = api.fetch_image(urls[number - 1], max_bytes=limit)
                 if not 0 < len(data) <= limit:
                     raise RepairError("replacement image is empty or exceeds verification limits")
                 remaining_pixels -= _image_pixels(data, remaining_pixels)
                 remaining_bytes -= len(data)
                 _check_title(title, manifest)
                 directory._check_path()
-                _stage(fd, data, staged, names[target.number - 1])
+                _stage(fd, data, staged, names[number - 1])
 
             # Validate all replacements before publishing any. The full snapshot
             # catches new extras and changes to healthy pages as well as targets.
@@ -243,14 +232,12 @@ def _apply(title: verify._Directory, manifest: tuple[int, ...], plan: Chapter,
                 directory._check_path()
                 if _file_signature(directory, temp.name) != temp.signature:
                     raise RepairError("temporary page changed before publishing")
-                if name in plan.files:
-                    if _file_signature(directory, name) != plan.files[name]:
-                        raise RepairError("page changed since the scan")
-                    os.replace(temp.name, name, src_dir_fd=fd, dst_dir_fd=fd)
-                else:
-                    # Publish a missing page atomically without clobbering a new file.
+                # Atomic no-clobber: even a destination created after the snapshot wins.
+                try:
                     os.link(temp.name, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                    os.unlink(temp.name, dir_fd=fd)
+                except FileExistsError:
+                    raise RepairError(f"page {name} appeared before publishing; left untouched") from None
+                os.unlink(temp.name, dir_fd=fd)
                 del staged[name]
         finally:
             with ExitStack() as cleanup:
@@ -312,7 +299,11 @@ def repair_title(out: Path, title_id: int, *, dry_run: bool,
                 except (OSError, verify.UnsafeFile, verify.InvalidChapter):
                     print(f"#{entry.no} not repairable: unsafe, missing, unreadable, or exceeds verification limits.")
                 else:
-                    if plan.targets:
+                    # No conditional replace primitive guards existing files from
+                    # non-cooperating writers. Never request or replace these pages.
+                    for name in plan.corrupt:
+                        print(f"#{entry.no} page {name} (corrupt): safe replacement is unavailable; left untouched.")
+                    if plan.missing:
                         plans.append(plan)
             _check_title(title, manifest)
             if not plans:
@@ -321,10 +312,8 @@ def repair_title(out: Path, title_id: int, *, dry_run: bool,
                 return results, False
             print("Repair plan (subject to upstream and local safety checks):")
             for plan in plans:
-                for target in plan.targets:
-                    page = target.name or f"{target.number:03d}"
-                    problem = "corrupt" if target.name else "missing"
-                    print(f"  #{plan.entry.no} page {page} ({problem})")
+                for number in plan.missing:
+                    print(f"  #{plan.entry.no} page {number:03d} (missing)")
             if dry_run:
                 print("Dry run: no network requests or files written.")
                 return results, False
@@ -349,7 +338,7 @@ def repair_title(out: Path, title_id: int, *, dry_run: bool,
                 except APPLY_ERRORS:
                     reason = "unsafe or changed local files, or invalid replacement image"
                 else:
-                    print(f"#{plan.entry.no} repaired {len(plan.targets)} page(s).")
+                    print(f"#{plan.entry.no} restored {len(plan.missing)} missing page(s).")
                     continue
                 print(f"#{plan.entry.no} repair stopped: {reason}.")
                 failed = True

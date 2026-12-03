@@ -231,7 +231,7 @@ digests, so this check cannot detect substitutions or damage that still
 decodes successfully. Entries must use the downloader's layout. Links inside
 the collection are rejected; run verification after downloads or edits finish.
 
-#### Repair damaged folder pages
+#### Restore missing folder pages
 
 ```bash
 wt verify 183559 --repair --out ~/comics           # review and approve the plan
@@ -239,32 +239,36 @@ wt verify 183559 --repair --dry-run --out ~/comics # plan only, offline
 wt verify 183559 --repair --yes --out ~/comics     # approve without a prompt
 ```
 
-Repair lists the chapter and each eligible corrupt or missing page before making
-requests or writing files. Missing pages are listed by number until their
-extension can be checked against the viewer. Without `--yes`, repair requires an
-interactive `y` or `yes`; declining, EOF, and noninteractive input make no changes.
-`--dry-run` and `--yes` require `--repair` and cannot be used together.
+Repair lists the chapter and each eligible missing page before making requests
+or writing files. It lists each page by number until its extension can be checked
+against the viewer. Repair reports existing corrupt pages but never downloads or
+overwrites them: an atomic rename alone cannot guarantee that a concurrent edit
+is preserved. A corrupt page left in the collection still causes exit `1`.
+Without `--yes`, repair requires an interactive `y` or `yes`; declining, EOF,
+and noninteractive input make no changes. `--dry-run` and `--yes` require
+`--repair` and cannot be used together.
 
 After approval, repair checks the anonymous Naver viewer for each affected
-chapter. It uses the viewer's page order and the downloader's numbered filenames
-to check the page count against the manifest and the filenames against the
-folder. It stops on missing or ambiguous upstream data, denied access, or
-redirects. It never uses login cookies or fetches healthy page images. The manifest
-does not record page URLs or digests, so repair cannot detect an upstream change
-that keeps the same page count and filenames.
+chapter. It requires a complete sequence of `content_image_*` IDs in viewer
+order, checks the page count against the manifest, and matches the downloader's
+numbered filenames against the folder. It stops on missing or ambiguous upstream
+data, denied access, or redirects. It never uses login cookies or fetches
+existing page images. The manifest does not record page URLs or digests, so
+repair cannot detect upstream substitutions that preserve IDs, count and filenames.
 
-Only pages in an existing, manifest-listed folder are eligible. Repair does not
-touch CBZ, PDF, AVIF, TIFF, other recognized unsupported images, unsafe paths or
-links, folders with extra or duplicate entries, or chapters that do not map
-cleanly to the viewer. Actual writes require directory-relative, no-follow file
-operations (available on Linux; platforms without these operations can still use
-`--dry-run`). Use an output path without symlinks or `..` components. Do not run
-repair concurrently with a download or other edits to the collection.
+Only pages in an existing, manifest-listed folder are eligible. Repair skips
+CBZ, PDF, and folders with unsupported or unrecognized image data, unsafe paths
+or links, extra or duplicate entries, or an ambiguous viewer mapping. Writes
+require directory-relative, no-follow file operations and hard links (tested on
+Linux); platforms without these operations can still use `--dry-run`. Use an
+output path without symlinks or `..` components. Wait for downloads and other
+collection edits to finish before running repair.
 
-Repair validates every replacement in a chapter before publishing any of them.
-It publishes each page atomically, does not rewrite healthy files or the
-manifest, and reports remaining problems. If a filesystem error interrupts
-publishing, earlier replacements in the same chapter may already be in place.
+Repair validates all fetched pages in a chapter before publishing any of them.
+It publishes each page atomically only if its destination name is still absent.
+It never rewrites existing files or the manifest and reports remaining problems.
+If a filesystem error interrupts publishing, earlier restored pages in the same
+chapter may already be in place.
 Exit `0` means all manifest chapters passed; `1` means repair failed or problems
 remain (including dry-run plans with issues or declined repairs); `2` means
 invalid arguments. An interrupt exits `130`.

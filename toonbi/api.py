@@ -146,7 +146,7 @@ class _RepairImages(HTMLParser):
     def __init__(self):
         super().__init__()
         self.urls: List[str] = []
-        self.ids: List[Optional[int]] = []
+        self.ids: List[int] = []
         self.paths: set[str] = set()
 
     def handle_starttag(self, tag, attrs):
@@ -169,10 +169,10 @@ class _RepairImages(HTMLParser):
             raise ValueError
         self.paths.add(path)
         self.urls.append(url)
-        ids = [value for key, value in attrs if key == "id" and value and value.startswith("content_image_")]
-        if len(ids) > 1 or (ids and not re.fullmatch(r"content_image_[0-9]{1,6}", ids[0])):
+        ids = [value for key, value in attrs if key == "id"]
+        if len(ids) != 1 or not ids[0] or not re.fullmatch(r"content_image_[0-9]{1,6}", ids[0]):
             raise ValueError
-        self.ids.append(int(ids[0].rsplit("_", 1)[1]) if ids else None)
+        self.ids.append(int(ids[0].rsplit("_", 1)[1]))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -430,9 +430,10 @@ class NaverComic:
             try:
                 parser.feed(html)
                 parser.close()
-                if any(index is not None for index in parser.ids):
-                    count = len(parser.ids)
-                    if parser.ids not in (list(range(count)), list(range(1, count + 1))):
+                if parser.ids:
+                    first = parser.ids[0]
+                    if first not in (0, 1) or any(index != first + offset
+                                                   for offset, index in enumerate(parser.ids)):
                         raise ValueError
             except (ValueError, AssertionError):
                 raise EpisodeUnavailable("ambiguous viewer image list") from None

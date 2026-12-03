@@ -306,7 +306,7 @@ def build_parser(*, verify_errors: bool = False) -> argparse.ArgumentParser:
     verify.verify_errors = True
     verify.add_argument("title_id", type=_positive_title_id, help="positive numeric Naver title ID")
     verify.add_argument("--out", metavar="DIR", help="download directory (default: config or out)")
-    verify.add_argument("--repair", action="store_true", help="offer to repair damaged or missing folder pages")
+    verify.add_argument("--repair", action="store_true", help="offer to restore missing folder pages without overwriting files")
     mode = verify.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="with --repair, show the plan offline without writes")
     mode.add_argument("--yes", action="store_true", help="with --repair, approve the plan without a prompt")

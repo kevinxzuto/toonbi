@@ -22,7 +22,15 @@ from toonbi.repair import HAS_SAFE_WRITES
 
 BASE = "https://comic.naver.com/webtoon/detail?titleId=123&no=1"
 URLS = [f"https://image-comic.pstatic.net/{n}.png?sig=private-value" for n in (1, 2, 3)]
+TRUNCATED_PNG = b"\x89PNG\r\n\x1a\n"
 requires_safe_writes = unittest.skipUnless(HAS_SAFE_WRITES, "requires directory-relative no-follow writes")
+
+
+def viewer(urls, *, ids=True):
+    return "".join(
+        f'<img src="{url}" alt="comic content"{f" id=content_image_{i}" if ids else ""}>'
+        for i, url in enumerate(urls)
+    ).encode()
 
 
 class Response(io.BytesIO):
@@ -62,8 +70,7 @@ class TestRepair(unittest.TestCase):
         if url in self.reply:
             return self.reply[url]()
         if url == BASE:
-            return Response(url, "".join(f'<img src="{src}" alt="comic content">'
-                                         for src in self.urls).encode())
+            return Response(url, viewer(self.urls))
         return Response(url, self.original[URLS.index(url)])
 
     def run_verify(self, *flags, answer="n", out=None, tty=True):
@@ -80,18 +87,23 @@ class TestRepair(unittest.TestCase):
         return code, output.getvalue(), prompt.call_count
 
     @requires_safe_writes
-    def test_yes_repairs_only_corrupt_and_missing_pages(self):
+    def test_yes_repairs_missing_page_without_touching_existing_corrupt_page(self):
         healthy = self.pages[0].stat()
-        self.pages[1].write_bytes(b"broken")
+        self.pages[1].write_bytes(TRUNCATED_PNG)
+        corrupt = self.pages[1].stat()
         self.pages[2].unlink()
         code, output, prompted = self.run_verify("--repair", "--yes")
-        self.assertEqual(code, 0, output)
+        self.assertEqual(code, 1, output)
         self.assertEqual(prompted, 0)
         self.assertIn("#1 page 002.png", output)
+        self.assertIn("safe replacement is unavailable", output)
         self.assertIn("#1 page 003", output)
         self.assertNotIn("page 001", output)
-        self.assertEqual(self.requests, [BASE, URLS[1], URLS[2]])
-        self.assertEqual([path.read_bytes() for path in self.pages], self.original)
+        self.assertEqual(self.requests, [BASE, URLS[2]])
+        self.assertEqual([path.read_bytes() for path in self.pages],
+                         [self.original[0], TRUNCATED_PNG, self.original[2]])
+        self.assertEqual(self.pages[1].stat().st_ino, corrupt.st_ino)
+        self.assertEqual(self.pages[1].stat().st_mtime_ns, corrupt.st_mtime_ns)
         self.assertEqual(self.pages[0].stat().st_ino, healthy.st_ino)
         self.assertEqual(self.pages[0].stat().st_mtime_ns, healthy.st_mtime_ns)
         self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
@@ -130,8 +142,7 @@ class TestRepair(unittest.TestCase):
 
         def after_confirmation():
             output_at_first_request.append(cast(io.StringIO, sys.stdout).getvalue())
-            return Response(BASE, "".join(f'<img src="{src}" alt="comic content">'
-                                          for src in URLS).encode())
+            return Response(BASE, viewer(URLS))
 
         self.reply[BASE] = after_confirmation
         code, output, prompted = self.run_verify("--repair", answer="yes")
@@ -141,7 +152,7 @@ class TestRepair(unittest.TestCase):
 
     @requires_safe_writes
     def test_transport_error_after_staging_one_page_cleans_up_without_publishing(self):
-        self.pages[0].write_bytes(b"")
+        self.pages[0].unlink()
         self.pages[2].unlink()
 
         def fail():
@@ -153,31 +164,41 @@ class TestRepair(unittest.TestCase):
         self.assertIn("image CDN | image-comic.pstatic.net | timeout", output)
         self.assertNotIn("private-value", output)
         self.assertEqual(self.requests, [BASE, URLS[0], URLS[2], URLS[2], URLS[2]])
-        self.assertEqual(self.pages[0].read_bytes(), b"")
-        self.assertEqual(set(self.chapter.iterdir()), set(self.pages[:2]))
+        self.assertEqual(set(self.chapter.iterdir()), {self.pages[1]})
+        self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
+
+    @requires_safe_writes
+    def test_same_suffix_reorder_without_ids_does_not_download(self):
+        self.pages[1].unlink()
+        self.reply[BASE] = lambda: Response(BASE, viewer([URLS[1], URLS[0], URLS[2]], ids=False))
+        code, output, _ = self.run_verify("--repair", "--yes")
+        self.assertEqual(code, 1, output)
+        self.assertIn("no unambiguous image list", output)
+        self.assertEqual(self.requests, [BASE])
+        self.assertFalse(self.pages[1].exists())
         self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
 
     @requires_safe_writes
     def test_viewer_refuses_short_duplicate_reordered_and_noncanonical_mapping(self):
-        def html(urls):
-            return "".join(f'<img src="{url}" alt="comic content">' for url in urls).encode()
-
-        for body in (html(URLS[:2]), html([URLS[0], URLS[0] + "2", URLS[2]]),
-                     html([URLS[0], URLS[1].replace(".png", ".jpg"), URLS[2]]),
-                     html([URLS[0], "https://example.invalid/2.png", URLS[2]]),
-                     html([URLS[0], URLS[1], URLS[2].replace(".png", ".avif")]),
-                     html([URLS[0], URLS[1], URLS[2]]) + b'<img alt="comic content">',
+        self.pages[0].unlink()
+        for body in (viewer(URLS[:2]), viewer([URLS[0], URLS[0] + "2", URLS[2]]),
+                     viewer([URLS[0], URLS[1].replace(".png", ".jpg"), URLS[2]]),
+                     viewer([URLS[0], "https://example.invalid/2.png", URLS[2]]),
+                     viewer([URLS[0], URLS[1], URLS[2].replace(".png", ".avif")]),
+                     viewer(URLS) + b'<img alt="comic content">',
+                     viewer(URLS).replace(b" id=content_image_1", b""),
+                     viewer(URLS).replace(b"id=content_image_1", b"id=content_image_0"),
+                     viewer(URLS).replace(b"id=content_image_1", b"id=other id=content_image_1"),
                      "".join(f'<img src="{url}" alt="comic content" id="content_image_{n}">'
                              for url, n in zip(URLS, (1, 3, 2))).encode()):
             with self.subTest(body=body[:100]):
-                self.pages[0].write_bytes(b"broken")
                 self.requests.clear()
                 self.reply[BASE] = lambda: Response(BASE, body)
                 code, output, _ = self.run_verify("--repair", "--yes")
                 self.assertEqual(code, 1, output)
                 self.assertNotIn("private-value", output)
                 self.assertEqual(self.requests, [BASE])
-                self.assertEqual(self.pages[0].read_bytes(), b"broken")
+                self.assertFalse(self.pages[0].exists())
 
     @requires_safe_writes
     def test_access_denied_or_redirect_never_fetches_pages(self):
@@ -199,22 +220,23 @@ class TestRepair(unittest.TestCase):
             self.assertFalse(self.pages[0].exists())
 
     @requires_safe_writes
-    def test_invalid_unsupported_and_oversize_replacements_leave_original(self):
-        self.pages[0].write_bytes(b"broken")
+    def test_invalid_unsupported_and_oversize_payloads_do_not_publish(self):
+        self.pages[0].unlink()
         tiff = io.BytesIO()
         Image.new("RGB", (4, 4)).save(tiff, "TIFF")
         for data, headers in ((b"<html>private-value", {}), (tiff.getvalue(), {}),
                               (b"z" * 2048, {}), (gzip.compress(b"z" * 2048), {"Content-Encoding": "gzip"})):
             with self.subTest(headers=headers, length=len(data)), patch("toonbi.verify.MAX_IMAGE_BYTES", 1024):
+                self.requests.clear()
                 self.reply[URLS[0]] = lambda: Response(URLS[0], data, headers)
                 code, output, _ = self.run_verify("--repair", "--yes")
                 self.assertEqual(code, 1, output)
                 self.assertNotIn("private-value", output)
-                self.assertEqual(self.pages[0].read_bytes(), b"broken")
-                self.assertEqual(set(self.chapter.iterdir()), set(self.pages))
+                self.assertEqual(self.requests, [BASE, URLS[0]])
+                self.assertEqual(set(self.chapter.iterdir()), set(self.pages[1:]))
 
     def test_local_unsupported_and_extra_entries_prevent_repair(self):
-        self.pages[0].write_bytes(b"broken")
+        self.pages[0].unlink()
         for fmt in ("TIFF", "PPM"):
             Image.new("RGB", (4, 4)).save(self.pages[1], fmt)
             code, output, _ = self.run_verify("--repair", "--yes")
@@ -222,7 +244,7 @@ class TestRepair(unittest.TestCase):
             self.assertIn("unsupported image data", output)
             self.assertEqual(self.requests, [])
         self.pages[1].write_bytes(self.original[1])
-        for name in ("001.jpg", "004.png", "extra.avif"):
+        for name in ("002.jpg", "004.png", "extra.avif"):
             with self.subTest(name=name):
                 extra = self.chapter / name
                 extra.write_bytes(self.original[0])
@@ -231,7 +253,21 @@ class TestRepair(unittest.TestCase):
                 self.assertIn("extra", output)
                 self.assertEqual(self.requests, [])
                 extra.unlink()
-        self.assertEqual(self.pages[0].read_bytes(), b"broken")
+        self.assertFalse(self.pages[0].exists())
+
+    def test_tga_in_canonical_png_name_blocks_repair_before_network(self):
+        self.pages[0].unlink()
+        Image.new("RGB", (4, 4)).save(self.pages[1], "TGA", id_section=b"fixture")
+        with Image.open(self.pages[1]) as image:
+            self.assertEqual(image.format, "TGA")
+        before = self.pages[1].read_bytes()
+        code, output, _ = self.run_verify("--repair", "--yes")
+        self.assertEqual(code, 1, output)
+        self.assertIn("unsupported image data", output)
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.pages[0].exists())
+        self.assertEqual(self.pages[1].read_bytes(), before)
+        self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
 
     def test_extra_unsupported_entry_is_reported_even_with_all_expected_pages_healthy(self):
         extra = self.chapter / "004.avif"
@@ -302,7 +338,7 @@ class TestRepair(unittest.TestCase):
 
     @requires_safe_writes
     def test_changed_page_during_download_is_not_overwritten(self):
-        self.pages[0].write_bytes(b"broken")
+        self.pages[0].unlink()
 
         def concurrent_edit():
             self.pages[0].write_bytes(b"concurrent editor")
@@ -316,8 +352,28 @@ class TestRepair(unittest.TestCase):
         self.assertEqual(set(self.chapter.iterdir()), set(self.pages))
 
     @requires_safe_writes
+    def test_new_destination_at_publication_is_never_clobbered(self):
+        self.pages[0].unlink()
+        link = os.link
+
+        def concurrent_create(src, dst, **kwargs):
+            self.assertEqual(dst, self.pages[0].name)
+            with self.pages[0].open("xb") as stream:
+                stream.write(b"concurrent editor")
+            return link(src, dst, **kwargs)
+
+        with patch("toonbi.repair.os.link", side_effect=concurrent_create):
+            code, output, _ = self.run_verify("--repair", "--yes")
+        self.assertEqual(code, 1, output)
+        self.assertIn("page 001.png appeared before publishing; left untouched", output)
+        self.assertEqual(self.requests, [BASE, URLS[0]])
+        self.assertEqual(self.pages[0].read_bytes(), b"concurrent editor")
+        self.assertEqual(set(self.chapter.iterdir()), set(self.pages))
+        self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
+
+    @requires_safe_writes
     def test_changed_manifest_during_download_stops_repair(self):
-        self.pages[0].write_bytes(b"broken")
+        self.pages[0].unlink()
         changed_manifest = self.manifest_before + b"\n"
 
         def concurrent_edit():
@@ -328,7 +384,7 @@ class TestRepair(unittest.TestCase):
         code, output, _ = self.run_verify("--repair", "--yes")
         self.assertEqual(code, 1, output)
         self.assertIn("manifest changed since the scan", output)
-        self.assertEqual(self.pages[0].read_bytes(), b"broken")
+        self.assertFalse(self.pages[0].exists())
         self.assertEqual(self.manifest.read_bytes(), changed_manifest)
 
     @requires_safe_writes
