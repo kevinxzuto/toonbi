@@ -211,12 +211,16 @@ It reads `<title_id>/manifest.json` and checks the chapters recorded there
 without contacting Naver, extracting archives, or modifying the collection.
 
 For folders and CBZs, `wt verify` checks the numbered image sequence, page
-count, and whether Pillow can decode the images. It also checks CBZ member
-CRCs. Missing chapters or pages and page-count mismatches are `incomplete`.
-Unreadable images or archives, unsafe file types, and data above verification
-limits are `corrupt` (not verified). PDF contents are `unsupported`; inspect
-them separately. Fix the reported issue or re-download the affected chapter
-with `wt download <title_id> --eps <chapter> --overwrite` if appropriate.
+count, and whether Pillow can decode JPEG, PNG, GIF, WebP, and BMP pages.
+It also checks CBZ member CRCs. Missing chapters or pages, including an empty
+but valid ZIP, and page-count mismatches are `incomplete`. Unreadable
+images or archives, unsafe file types, and data above verification limits
+are `corrupt` (not verified). TIFF pages are recognized by their signature
+(even when named `.jpg`) but not decoded. Chapters containing them are
+`unsupported` unless another problem is found first. PDF contents are also
+`unsupported`; inspect them separately. Fix the reported issue or re-download
+the affected chapter with `wt download <title_id> --eps <chapter> --overwrite`
+if appropriate.
 
 Exit status is `0` only when at least one chapter was checked and every
 manifest entry is `OK`; `1` means a problem prevented verification, including

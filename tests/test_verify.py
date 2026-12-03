@@ -12,7 +12,13 @@ from unittest.mock import patch
 from PIL import Image
 
 from toonbi.cli import main
-from toonbi.download import episode_path, pack_cbz, pack_pdf, update_manifest
+from toonbi.download import (
+    episode_path,
+    expected_paths,
+    pack_cbz,
+    pack_pdf,
+    update_manifest,
+)
 from toonbi.models import Episode, Webtoon
 
 
@@ -82,6 +88,30 @@ class TestVerify(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("#1 OK", output)
 
+    def test_tiff_with_downloader_fallback_suffix_is_unsupported(self):
+        self.record(no=3)  # Normal PNG control.
+        for no, fmt in ((1, "folder"), (2, "cbz")):
+            chapter = episode_path(self.root, 123, no, fmt)
+            source = chapter if fmt == "folder" else self.base / "tiff-source"
+            source.mkdir(parents=True)
+            pages = expected_paths(["https://example.invalid/page.tiff"], source)
+            self.assertEqual(pages[0].name, "001.jpg")
+            Image.new("RGB", (4, 4)).save(pages[0], "TIFF")
+            if fmt == "cbz":
+                pack_cbz(pages, chapter)
+            update_manifest(self.root, Webtoon(title_id=123, title="Example"), Episode(no=no), fmt, pages, chapter)
+
+        code, output = self.verify("123", "--out", str(self.root))
+        self.assertEqual(code, 1, output)
+        self.assertIn("#1 unsupported: TIFF", output)
+        self.assertIn("#2 unsupported: TIFF", output)
+        self.assertIn("#3 OK", output)
+        with patch("toonbi.verify.MAX_IMAGE_BYTES", 100):
+            code, output = self.verify("123", "--out", str(self.root))
+        self.assertEqual(code, 1, output)
+        self.assertIn("#1 corrupt: image file is empty or exceeds the size limit", output)
+        self.assertIn("#2 corrupt: CBZ image is empty or exceeds the size limit", output)
+
     def test_invalid_cbz_and_bad_crc_are_corrupt(self):
         chapter, files = self.record(fmt="cbz")
         original = chapter.read_bytes()
@@ -107,6 +137,14 @@ class TestVerify(unittest.TestCase):
         code, output = self.verify("123", "--out", str(self.root))
         self.assertEqual(code, 1, output)
         self.assertIn("#1 incomplete: page 001 missing", output)
+
+    def test_empty_but_valid_cbz_is_incomplete(self):
+        chapter, _ = self.record(fmt="cbz", pages=1)
+        with zipfile.ZipFile(chapter, "w"):
+            pass
+        code, output = self.verify("123", "--out", str(self.root))
+        self.assertEqual(code, 1, output)
+        self.assertIn("#1 incomplete: page 001 missing; found 0 image file(s), expected 1", output)
 
     def test_cbz_expansion_limit_is_enforced(self):
         self.record(fmt="cbz")
