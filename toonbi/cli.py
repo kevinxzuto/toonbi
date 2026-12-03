@@ -208,7 +208,7 @@ class _CommandArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> NoReturn:
         if self.verify_errors:
-            message = "expected `wt verify <positive numeric title_id> [--out DIR]`"
+            message = "expected `wt verify <positive numeric title_id> [--out DIR] [--repair [--dry-run | --yes]]`"
         super().error(message)
 
 
@@ -302,10 +302,14 @@ def build_parser(*, verify_errors: bool = False) -> argparse.ArgumentParser:
     dl.add_argument("--dry-run", action="store_true", help="show what would be downloaded")
     dl.set_defaults(func=cmd_download)
 
-    verify = sub.add_parser("verify", help="check local downloads offline", allow_abbrev=False)
+    verify = sub.add_parser("verify", help="check local downloads; optionally repair folder pages", allow_abbrev=False)
     verify.verify_errors = True
     verify.add_argument("title_id", type=_positive_title_id, help="positive numeric Naver title ID")
     verify.add_argument("--out", metavar="DIR", help="download directory (default: config or out)")
+    verify.add_argument("--repair", action="store_true", help="offer to repair damaged or missing folder pages")
+    mode = verify.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="with --repair, show the plan offline without writes")
+    mode.add_argument("--yes", action="store_true", help="with --repair, approve the plan without a prompt")
 
     o = sub.add_parser("open", parents=[common], help="open a webtoon or chapter in the browser")
     o.add_argument("ref")
@@ -719,19 +723,36 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     try:
         out = Path(args.out or load_config().get("out") or "out").expanduser()
-        results = verify_title(out, args.title_id)
+        repair_failed = False
+        if args.repair:
+            from .repair import repair_title
+
+            def approve() -> bool:
+                if args.yes:
+                    return True
+                if not sys.stdin.isatty():
+                    print("No interactive input; use --yes to approve repair.")
+                    return False
+                try:
+                    return input("Repair these pages? [y/N] ").strip().lower() in ("y", "yes")
+                except EOFError:
+                    return False
+
+            results, repair_failed = repair_title(out, args.title_id, dry_run=args.dry_run, approve=approve)
+        else:
+            results = verify_title(out, args.title_id)
     except ManifestError as exc:
         print(f"Manifest error for title {args.title_id}: {exc}")
         return 1
     except (TypeError, ValueError, RuntimeError, OSError):
         print("Cannot use the download directory; check --out or the configured out directory.")
         return 1
-    counts = dict.fromkeys(("OK", "incomplete", "corrupt", "unsupported"), 0)
+    counts: dict[str, int] = dict.fromkeys(("OK", "incomplete", "corrupt", "unsupported"), 0)
     for result in results:
         print(f"#{result.no} {result.status}: {result.detail}")
         counts[result.status] += 1
     print("Summary: " + ", ".join(f"{count} {status}" for status, count in counts.items()))
-    return 0 if results and counts["OK"] == len(results) else 1
+    return 0 if not repair_failed and results and counts["OK"] == len(results) else 1
 
 
 def cmd_open(args: argparse.Namespace, ctx: Ctx) -> int:
@@ -885,7 +906,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _merge_globals(args, gargs)
 
     if args.command == "verify":
-        # Offline: do not initialize the API, cache, or renderer.
+        if not args.repair and (args.dry_run or args.yes):
+            parser.error("--dry-run and --yes require --repair")
+        # Do not initialize the normal API, cache, or renderer.
         try:
             return cmd_verify(args)
         except KeyboardInterrupt:

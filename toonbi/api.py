@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -10,13 +11,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from .diagnostics import Diagnostic, TRANSPORT_ERRORS, classify, hostname
 from .models import DAY_ALIASES, DAYS, GENRES, Episode, Webtoon
 
 BASE = "https://comic.naver.com"
+COMIC_CDN = "image-comic.pstatic.net"
+NON_COMIC_IMAGES = ("agerate", "blank.gif", "/static/", "ad_", "ad-")
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -126,14 +131,68 @@ def extract_images(html: str) -> List[str]:
             found.append(url.replace("&amp;", "&"))
         if found:
             break
-    skip = ("agerate", "blank.gif", "/static/", "ad_", "ad-")
     out = []
     for url in found:
-        if any(s in url for s in skip):
+        if any(s in url for s in NON_COMIC_IMAGES):
             continue
         if url not in out:
             out.append(url)
     return out
+
+
+class _RepairImages(HTMLParser):
+    """Preserve viewer order and reject ambiguous sources instead of deduplicating."""
+
+    def __init__(self):
+        super().__init__()
+        self.urls: List[str] = []
+        self.ids: List[Optional[int]] = []
+        self.paths: set[str] = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "img" or ("alt", "comic content") not in attrs:
+            return
+        found = [value for key, value in attrs if key in ("src", "data-src") and value]
+        sources = {value for value in found if not any(part in value for part in NON_COMIC_IMAGES)}
+        if len(sources) != 1:
+            raise ValueError
+        url = sources.pop()
+        if any(not 32 < ord(char) < 127 or char == "\\" for char in url):
+            raise ValueError
+        parsed = urllib.parse.urlsplit(url)
+        # The public viewer's known CDN only. Reject query-only duplicate variants.
+        path = urllib.parse.unquote(parsed.path)
+        if (parsed.scheme != "https" or parsed.netloc.lower() != COMIC_CDN
+                or not path.startswith("/") or parsed.fragment or path in self.paths
+                or any(part in ("", ".", "..") for part in path.split("/")[1:])
+                or Path(path).suffix.lower() in (".avif", ".tiff", ".tif")):
+            raise ValueError
+        self.paths.add(path)
+        self.urls.append(url)
+        ids = [value for key, value in attrs if key == "id" and value and value.startswith("content_image_")]
+        if len(ids) > 1 or (ids and not re.fullmatch(r"content_image_[0-9]{1,6}", ids[0])):
+            raise ValueError
+        self.ids.append(int(ids[0].rsplit("_", 1)[1]) if ids else None)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _bounded_body(resp, limit: int) -> bytes:
+    raw = resp.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    encoding = (resp.headers.get("Content-Encoding") or "identity").lower()
+    if encoding == "gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            raw = stream.read(limit + 1)
+    elif encoding != "identity":
+        raise ValueError
+    if len(raw) > limit:
+        raise ValueError
+    return raw
 
 
 def _cache_key(url: str, auth: bool) -> str:
@@ -190,10 +249,13 @@ class NaverComic:
         retries: Optional[int] = None,
         with_url: bool = False,
         stage: str = "metadata API",
+        max_bytes: Optional[int] = None,
     ):
         """Fetch a URL. Returns bytes, or (bytes, final_url) when with_url=True."""
         ttl = self.cache_ttl if ttl is None else ttl
         key = _cache_key(url, bool(self.cookie))
+        if max_bytes is not None:
+            cache = False
         if cache:
             hit = self.cache.get(key, ttl)
             if hit is not None:
@@ -203,14 +265,24 @@ class NaverComic:
         attempts = self.retries if retries is None else retries
         host = hostname(url)
         diagnostic = Diagnostic(stage, host, "connection")
+        open_url = (urllib.request.urlopen if max_bytes is None
+                    else urllib.request.build_opener(_NoRedirect()).open)
         for attempt in range(attempts):
             try:
                 req = urllib.request.Request(url, headers=self._headers(referer))
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = resp.read()
+                with open_url(req, timeout=self.timeout) as resp:
                     final_url = resp.geturl()
-                    if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-                        data = gzip.decompress(data)
+                    if max_bytes is None:
+                        data = resp.read()
+                        if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                            data = gzip.decompress(data)
+                    else:
+                        try:
+                            if final_url != url or getattr(resp, "status", 200) != 200:
+                                raise ValueError
+                            data = _bounded_body(resp, max_bytes)
+                        except (ValueError, EOFError, zlib.error, gzip.BadGzipFile):
+                            raise NaverError(diagnostic=Diagnostic(stage, host, "invalid-response")) from None
                 self._log(f"GET {url} ({len(data)} bytes)")
                 if cache:
                     self.cache.set(key, data)
@@ -218,7 +290,8 @@ class NaverComic:
                     time.sleep(self.delay)
                 return (data, final_url) if with_url else data
             except urllib.error.HTTPError as exc:
-                exc.close()
+                if exc.fp is not None:
+                    exc.close()
                 diagnostic = classify(stage, host, exc)
                 if exc.code == 404:
                     raise NotFound(diagnostic=diagnostic) from None
@@ -338,7 +411,7 @@ class NaverComic:
             "recent_count": len(ratings),
         }
 
-    def episode_images(self, title_id: int, no: int) -> List[str]:
+    def episode_images(self, title_id: int, no: int, *, max_bytes: Optional[int] = None) -> List[str]:
         url = f"{BASE}/webtoon/detail?titleId={title_id}&no={no}"
         raw, final_url = self._request(
             url,
@@ -347,9 +420,23 @@ class NaverComic:
             cache=False,
             with_url=True,
             stage="episode page",
+            max_bytes=max_bytes,
         )
         html = raw.decode("utf-8", "replace")
-        images = extract_images(html)
+        if max_bytes is None:
+            images = extract_images(html)
+        else:
+            parser = _RepairImages()
+            try:
+                parser.feed(html)
+                parser.close()
+                if any(index is not None for index in parser.ids):
+                    count = len(parser.ids)
+                    if parser.ids not in (list(range(count)), list(range(1, count + 1))):
+                        raise ValueError
+            except (ValueError, AssertionError):
+                raise EpisodeUnavailable("ambiguous viewer image list") from None
+            images = parser.urls
         if images:
             return images
         if "/webtoon/detail" not in final_url:
@@ -365,8 +452,8 @@ class NaverComic:
     def image(self, url: str, *, ttl: int = 86400) -> bytes:
         return self._request(url, ttl=ttl, cache=True, stage="image CDN")
 
-    def fetch_image(self, url: str) -> bytes:
-        return self._request(url, cache=False, retries=3, stage="image CDN")
+    def fetch_image(self, url: str, *, max_bytes: Optional[int] = None) -> bytes:
+        return cast(bytes, self._request(url, cache=False, retries=3, stage="image CDN", max_bytes=max_bytes))
 
     # ---------------------------------------------------------------- resolve
 

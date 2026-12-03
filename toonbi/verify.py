@@ -106,7 +106,7 @@ class _Directory:
         else:
             fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
             try:
-                yield _Directory(path, fd)
+                yield _Directory(path, fd, self)
             finally:
                 os.close(fd)
 
