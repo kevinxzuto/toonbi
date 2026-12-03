@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from email.message import Message
+from http.client import HTTPResponse
 from pathlib import Path
+from socket import socket
 from typing import cast
 from urllib.error import HTTPError, URLError
 from unittest.mock import patch
@@ -37,7 +39,25 @@ class Response(io.BytesIO):
     def __init__(self, url, data, headers=None):
         super().__init__(data)
         self.url = url
-        self.headers = headers or {}
+        self.headers = Message()
+        for key, value in (headers or {}).items():
+            self.headers[key] = value
+
+    def geturl(self):
+        return self.url
+
+
+class FramedResponse(HTTPResponse):
+    """Use the stdlib HTTP parser with an in-memory wire response."""
+
+    def __init__(self, url, wire):
+        class Socket:
+            def makefile(self, mode):
+                return io.BytesIO(wire)
+
+        super().__init__(cast(socket, Socket()))
+        self.url = url
+        self.begin()
 
     def geturl(self):
         return self.url
@@ -166,6 +186,58 @@ class TestRepair(unittest.TestCase):
         self.assertEqual(self.requests, [BASE, URLS[0], URLS[2], URLS[2], URLS[2]])
         self.assertEqual(set(self.chapter.iterdir()), {self.pages[1]})
         self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
+
+    @requires_safe_writes
+    def test_content_length_must_match_wire_bytes_before_publishing(self):
+        for encoding in ("identity", "gzip"):
+            for truncated in (False, True):
+                with self.subTest(encoding=encoding, truncated=truncated):
+                    for page in (self.pages[0], self.pages[2]):
+                        if page.exists():
+                            page.unlink()
+                    self.requests.clear()
+                    data = self.original[2]
+                    if encoding == "gzip":
+                        data = gzip.compress(data)
+                    declared = len(data) + (20 if truncated else 0)
+                    wire = (f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n"
+                            f"Content-Encoding: {encoding}\r\n\r\n").encode() + data
+                    self.reply[URLS[2]] = lambda: FramedResponse(URLS[2], wire)
+                    code, output, _ = self.run_verify("--repair", "--yes")
+                    self.assertEqual(code, int(truncated), output)
+                    self.assertEqual(self.requests, [BASE, URLS[0], URLS[2]])
+                    self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
+                    self.assertNotIn("private-value", output)
+                    if truncated:
+                        self.assertIn("image CDN | image-comic.pstatic.net | invalid-response", output)
+                        self.assertEqual(set(self.chapter.iterdir()), {self.pages[1]})
+                    else:
+                        self.assertEqual(set(self.chapter.iterdir()), set(self.pages))
+                        self.assertEqual([page.read_bytes() for page in self.pages], self.original)
+
+    @requires_safe_writes
+    def test_ambiguous_content_length_does_not_publish(self):
+        self.pages[0].unlink()
+        data = self.original[0]
+        size = len(data)
+        for framing in (f"Content-Length: +{size}\r\n",
+                        f"Content-Length: {size}\r\nContent-Length: {size + 20}\r\n",
+                        f"Content-Length: {size}\r\nTransfer-Encoding: chunked\r\n"):
+            with self.subTest(framing=framing):
+                body = data
+                if "chunked" in framing:
+                    body = f"{size:x}\r\n".encode() + data + b"\r\n0\r\n\r\n"
+                wire = f"HTTP/1.1 200 OK\r\n{framing}\r\n".encode() + body
+                self.reply[URLS[0]] = lambda: FramedResponse(URLS[0], wire)
+                code, output, _ = self.run_verify("--repair", "--yes")
+                self.assertEqual(code, 1, output)
+                self.assertIn("image CDN | image-comic.pstatic.net | invalid-response", output)
+                self.assertEqual(set(self.chapter.iterdir()), set(self.pages[1:]))
+                self.assertEqual(self.manifest.read_bytes(), self.manifest_before)
+                self.assertNotIn("private-value", output)
+            # Restore the missing target if a subtest published it.
+            if self.pages[0].exists():
+                self.pages[0].unlink()
 
     @requires_safe_writes
     def test_same_suffix_reorder_without_ids_does_not_download(self):

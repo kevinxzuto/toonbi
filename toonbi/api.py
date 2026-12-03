@@ -181,8 +181,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _bounded_body(resp, limit: int) -> bytes:
+    lengths = resp.headers.get_all("Content-Length", [])
+    expected = None
+    if lengths:
+        if len(lengths) != 1 or resp.headers.get_all("Transfer-Encoding"):
+            raise ValueError
+        length = lengths[0].strip(" \t")
+        if not re.fullmatch(r"[0-9]+", length):
+            raise ValueError
+        expected = int(length)
+        if expected > limit:
+            raise ValueError
+
+    # A bounded HTTPResponse.read() can return early at EOF without raising.
+    # Content-Length describes the wire body before any content decoding.
     raw = resp.read(limit + 1)
-    if len(raw) > limit:
+    if len(raw) > limit or (expected is not None and len(raw) != expected):
         raise ValueError
     encoding = (resp.headers.get("Content-Encoding") or "identity").lower()
     if encoding == "gzip":
