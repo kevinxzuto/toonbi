@@ -115,6 +115,18 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("image CDN | image-comic.pstatic.net | ok", output)
         self.assertEqual(len(requests), 3)
 
+    def test_http_error_response_is_closed_without_reading_body(self):
+        marker = "https://example.test/?token=private-value"
+        body = ResponseBody(b"private-value")
+        error = urllib.error.HTTPError(marker, 429, marker, Message(), body)
+
+        status, output, _, _ = self.run_probe(metadata=error)
+
+        self.assertEqual(status, 1)
+        self.assertIn("metadata API | comic.naver.com | rate-limited | HTTP 429", output)
+        self.assertTrue(body.closed)
+        self.assertEqual(body.bytes_read, 0)
+
     def test_failed_episode_page_blocks_cdn(self):
         status, output, requests, _ = self.run_probe(detail=(503, b""))
         self.assertEqual(status, 1)

@@ -99,7 +99,9 @@ def _probe(
                 if not image and len(body) > TEXT_LIMIT:
                     return Diagnostic(stage, host, "response-too-large", status), b""
         except urllib.error.HTTPError as exc:
-            exc.close()
+            # On Python 3.9 a bodyless HTTPError has no initialized response to close.
+            if exc.fp is not None:
+                exc.close()
             return classify(stage, host, exc), b""
         except TRANSPORT_ERRORS as exc:
             diagnostic = classify(stage, host, exc)
