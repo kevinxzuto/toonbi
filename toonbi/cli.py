@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import webbrowser
 from dataclasses import dataclass
@@ -202,11 +203,27 @@ def add_global_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-v", "--verbose", action="store_true", default=None, help="debug logging")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+class _CommandArgumentParser(argparse.ArgumentParser):
+    verify_errors = False
+
+    def error(self, message: str) -> NoReturn:
+        if self.verify_errors:
+            message = "expected `wt verify <positive numeric title_id> [--out DIR]`"
+        super().error(message)
+
+
+def _positive_title_id(value: str) -> int:
+    digits = value.lstrip("0")
+    if not re.fullmatch(r"[0-9]{1,255}", digits):
+        raise argparse.ArgumentTypeError("expected a positive numeric title ID")
+    return int(digits)
+
+
+def build_parser(*, verify_errors: bool = False) -> argparse.ArgumentParser:
+    common = _CommandArgumentParser(add_help=False)
     add_global_args(common)
 
-    p = argparse.ArgumentParser(
+    p = _CommandArgumentParser(
         prog="wt",
         description="Naver Webtoon CLI: search, browse posters, list episodes, download chapters.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -220,10 +237,12 @@ def build_parser() -> argparse.ArgumentParser:
             "  wt episode 183559 654\n"
             "  wt download 183559 --eps 1-10 --format cbz\n"
             "  wt download '신의 탑' --latest 3 --out ~/comics\n"
+            "  wt verify 183559\n"
             "  wt tui\n"
             "  wt doctor\n"
         ),
     )
+    p.verify_errors = verify_errors
     p.add_argument("--version", action="version", version=f"toonbi {__version__} (wt)")
 
     sub = p.add_subparsers(dest="command", metavar="<command>")
@@ -282,6 +301,11 @@ def build_parser() -> argparse.ArgumentParser:
     dl.add_argument("--overwrite", action="store_true", help="re-download existing chapters")
     dl.add_argument("--dry-run", action="store_true", help="show what would be downloaded")
     dl.set_defaults(func=cmd_download)
+
+    verify = sub.add_parser("verify", help="check local downloads offline", allow_abbrev=False)
+    verify.verify_errors = True
+    verify.add_argument("title_id", type=_positive_title_id, help="positive numeric Naver title ID")
+    verify.add_argument("--out", metavar="DIR", help="download directory (default: config or out)")
 
     o = sub.add_parser("open", parents=[common], help="open a webtoon or chapter in the browser")
     o.add_argument("ref")
@@ -690,6 +714,26 @@ def cmd_download(args: argparse.Namespace, ctx: Ctx) -> int:
     return 0 if not counts.get("failed") else 1
 
 
+def cmd_verify(args: argparse.Namespace) -> int:
+    from .verify import ManifestError, verify_title
+
+    try:
+        out = Path(args.out or load_config().get("out") or "out").expanduser()
+        results = verify_title(out, args.title_id)
+    except ManifestError as exc:
+        print(f"Manifest error for title {args.title_id}: {exc}")
+        return 1
+    except (TypeError, ValueError, RuntimeError, OSError):
+        print("Cannot use the download directory; check --out or the configured out directory.")
+        return 1
+    counts = dict.fromkeys(("OK", "incomplete", "corrupt", "unsupported"), 0)
+    for result in results:
+        print(f"#{result.no} {result.status}: {result.detail}")
+        counts[result.status] += 1
+    print("Summary: " + ", ".join(f"{count} {status}" for status, count in counts.items()))
+    return 0 if results and counts["OK"] == len(results) else 1
+
+
 def cmd_open(args: argparse.Namespace, ctx: Ctx) -> int:
     tid = ctx.api.resolve(args.ref)
     if args.no is not None:
@@ -830,12 +874,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     add_global_args(gparser)
     gargs, rest = gparser.parse_known_args(argv)
 
-    parser = build_parser()
+    is_verify = rest[:1] == ["verify"]
+    parser = build_parser(verify_errors=is_verify)
+    if is_verify and any(value is not None for value in vars(gargs).values()):
+        parser.error("verify does not accept global options")
     if rest[:1] == ["doctor"] and rest[1:] not in ([], ["-h"], ["--help"]):
         # argparse normally echoes rejected values, which could include a signed URL.
         parser.error("doctor does not accept a target or additional arguments")
     args = parser.parse_args(rest)
     _merge_globals(args, gargs)
+
+    if args.command == "verify":
+        # Offline: do not initialize the API, cache, or renderer.
+        try:
+            return cmd_verify(args)
+        except KeyboardInterrupt:
+            return 130
 
     if args.command == "doctor":
         # Run before loading config, cookies, or the downloader cache.

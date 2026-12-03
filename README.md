@@ -79,6 +79,7 @@ wt download 183559 --eps 1-10     # download chapters 1–10 into out/183559/
 | `wt episode <ref> <no>` | one chapter, with image previews |
 | `wt images <ref> <no>` | raw image URLs, one per line |
 | `wt download <ref>` | download chapters |
+| `wt verify <title_id>` | verify local downloads offline |
 | `wt tui` | interactive UI |
 | `wt open <ref> [no]` | open in the browser |
 | `wt config` | show or change defaults |
@@ -196,6 +197,35 @@ wt download 183559 --latest 5 --overwrite    # re-download
 
 Paid chapters are skipped, existing chapters are skipped unless `--overwrite`,
 and the exit code is 1 if any chapter failed.
+
+### verify
+
+```bash
+wt verify 183559
+wt verify 183559 --out ~/comics
+```
+
+Use a positive numeric title ID. `--out` overrides the configured `out`;
+without either, the command uses `out` relative to the working directory.
+It reads `<title_id>/manifest.json` and checks the chapters recorded there
+without contacting Naver, extracting archives, or modifying the collection.
+
+For folders and CBZs, `wt verify` checks the numbered image sequence, page
+count, and whether Pillow can decode the images. It also checks CBZ member
+CRCs. Missing chapters or pages and page-count mismatches are `incomplete`.
+Unreadable images or archives, unsafe file types, and data above verification
+limits are `corrupt` (not verified). PDF contents are `unsupported`; inspect
+them separately. Fix the reported issue or re-download the affected chapter
+with `wt download <title_id> --eps <chapter> --overwrite` if appropriate.
+
+Exit status is `0` only when at least one chapter was checked and every
+manifest entry is `OK`; `1` means a problem prevented verification, including
+a missing, empty, or invalid manifest; `2` means invalid command arguments.
+
+Chapters absent from the manifest are not checked. The manifest has no trusted
+digests, so this check cannot detect substitutions or damage that still
+decodes successfully. Entries must use the downloader's layout. Links inside
+the collection are rejected; run verification after downloads or edits finish.
 
 ### open
 
