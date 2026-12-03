@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import zipfile
+from base64 import b64decode
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -106,6 +107,44 @@ class TestVerify(unittest.TestCase):
         self.assertIn("#1 unsupported: TIFF", output)
         self.assertIn("#2 unsupported: TIFF", output)
         self.assertIn("#3 OK", output)
+        with patch("toonbi.verify.MAX_IMAGE_BYTES", 100):
+            code, output = self.verify("123", "--out", str(self.root))
+        self.assertEqual(code, 1, output)
+        self.assertIn("#1 corrupt: image file is empty or exceeds the size limit", output)
+        self.assertIn("#2 corrupt: CBZ image is empty or exceeds the size limit", output)
+
+    def test_avif_with_downloader_fallback_suffix_is_unsupported(self):
+        # A 4x4 AVIF encoded with Pillow 13; tests do not require an AVIF encoder.
+        avif = b64decode(
+            "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAA"
+            "cGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAA"
+            "IwAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAA"
+            "FGlzcGUAAAAAAAAABAAAAAQAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEA"
+            "DQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAAK21kYXQSAAoIGAR9ogIaDQgyFRTHh4ZlAgggnlAA"
+            "AABIWtlc1jAXYA=="
+        )
+        # Use 'mif1' as the CBZ page's major brand, keeping 'avif' as a compatible brand.
+        compatible = avif[:8] + b"mif1" + avif[12:20] + b"avif" + avif[24:]
+        for no, fmt, data in ((1, "folder", avif), (2, "cbz", compatible)):
+            chapter = episode_path(self.root, 123, no, fmt)
+            source = chapter if fmt == "folder" else self.base / "avif-source"
+            source.mkdir(parents=True)
+            pages = expected_paths(["https://example.invalid/page.avif"], source)
+            self.assertEqual(pages[0].name, "001.jpg")
+            pages[0].write_bytes(data)
+            if fmt == "cbz":
+                pack_cbz(pages, chapter)
+            update_manifest(self.root, Webtoon(title_id=123, title="Example"), Episode(no=no), fmt, pages, chapter)
+
+        self.record(no=3, pages=1)
+        _, broken = self.record(no=4, pages=1)
+        broken[0].write_bytes(avif[:12])  # Truncated ftyp box, not a recognizable header.
+        code, output = self.verify("123", "--out", str(self.root))
+        self.assertEqual(code, 1, output)
+        self.assertIn("#1 unsupported: AVIF", output)
+        self.assertIn("#2 unsupported: AVIF", output)
+        self.assertIn("#3 OK", output)
+        self.assertIn("#4 corrupt", output)
         with patch("toonbi.verify.MAX_IMAGE_BYTES", 100):
             code, output = self.verify("123", "--out", str(self.root))
         self.assertEqual(code, 1, output)

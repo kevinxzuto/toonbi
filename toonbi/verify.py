@@ -32,6 +32,8 @@ MAX_CHAPTER_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_BYTES = MAX_CHAPTER_BYTES + 2 * MAX_ZIP_METADATA_BYTES
 IMAGE_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
 TIFF_SIGNATURES = (b"II\x2a\x00", b"MM\x00\x2a", b"II\x2b\x00", b"MM\x00\x2b")
+AVIF_BRANDS = (b"avif", b"avis")
+MAX_FILE_TYPE_BOX_BYTES = 4096
 HAS_DIR_FD = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
               and os.scandir in os.supports_fd and hasattr(os, "O_NOFOLLOW"))
 
@@ -191,11 +193,38 @@ def _manifest(title: _Directory, title_id: int) -> list[Entry]:
     return sorted(entries, key=lambda entry: entry.no)
 
 
-def _check_image(stream: BinaryIO, remaining_pixels: int) -> int | None:
-    # The downloader can name TIFF bytes .jpg. Recognize the header without
-    # enabling TIFF's directory parsing and codecs in the verification path.
-    if stream.read(4) in TIFF_SIGNATURES:
+def _unsupported_image_format(stream: BinaryIO) -> str | None:
+    # The downloader can save TIFF or AVIF bytes under a .jpg name.
+    header = stream.read(16)
+    if header[:4] in TIFF_SIGNATURES:
+        return "TIFF"
+    if len(header) < 16 or header[4:8] != b"ftyp":
         return None
+
+    # AVIF uses an ISO BMFF file type box. Inspect only a complete, bounded
+    # box at the start of the page; a brand indicates format, not validity.
+    size = int.from_bytes(header[:4], "big")
+    offset = 8
+    if size == 1:
+        size = int.from_bytes(header[8:16], "big")
+        offset = 16
+    if not offset + 8 <= size <= MAX_FILE_TYPE_BOX_BYTES or (size - offset) % 4:
+        return None
+    stream.seek(0)
+    box = stream.read(size)
+    if len(box) != size:
+        return None
+    if box[offset:offset + 4] in AVIF_BRANDS or any(
+        box[i:i + 4] in AVIF_BRANDS for i in range(offset + 8, size, 4)
+    ):
+        return "AVIF"
+    return None
+
+
+def _check_image(stream: BinaryIO, remaining_pixels: int) -> int | str:
+    unsupported = _unsupported_image_format(stream)
+    if unsupported is not None:
+        return unsupported
     stream.seek(0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # Do not print untrusted decoder diagnostics.
@@ -221,7 +250,7 @@ def _check_image(stream: BinaryIO, remaining_pixels: int) -> int | None:
     return pixels
 
 
-def _check_pages(names: list[str], expected: int, *, has_tiff: bool) -> tuple[str, str]:
+def _check_pages(names: list[str], expected: int, unsupported: set[str]) -> tuple[str, str]:
     if expected == 0:
         return "incomplete", "manifest records no pages for this chapter"
     numbers = set()
@@ -239,14 +268,15 @@ def _check_pages(names: list[str], expected: int, *, has_tiff: bool) -> tuple[st
         return "incomplete", f"page {missing:03d} missing; found {len(names)} image file(s), expected {expected}"
     if len(names) != expected:
         return "incomplete", f"found {len(names)} image file(s), expected {expected}"
-    if has_tiff:
-        return "unsupported", "TIFF page contents are not checked; inspect the files separately"
+    if unsupported:
+        formats = ", ".join(sorted(unsupported))
+        return "unsupported", f"{formats} page contents are not checked; inspect the files separately"
     return "OK", f"verified {expected} page(s)"
 
 
 def _folder(directory: _Directory, pages: int) -> tuple[str, str]:
     names = []
-    has_tiff = False
+    unsupported = set()
     remaining = MAX_CHAPTER_BYTES
     remaining_pixels = MAX_CHAPTER_PIXELS
     for index, name in enumerate(directory.names()):
@@ -266,12 +296,12 @@ def _folder(directory: _Directory, pages: int) -> tuple[str, str]:
                 raise InvalidChapter("image size changed during verification")
             remaining -= size
         with io.BytesIO(data) as image:
-            pixels = _check_image(image, remaining_pixels)
-        if pixels is None:
-            has_tiff = True
+            checked = _check_image(image, remaining_pixels)
+        if isinstance(checked, str):
+            unsupported.add(checked)
         else:
-            remaining_pixels -= pixels
-    return _check_pages(names, pages, has_tiff=has_tiff)
+            remaining_pixels -= checked
+    return _check_pages(names, pages, unsupported)
 
 
 class _ZipSource(io.BufferedIOBase):
@@ -318,7 +348,7 @@ def _cbz(title: _Directory, entry: Entry) -> tuple[str, str]:
             ) > MAX_CHAPTER_BYTES:
                 raise InvalidChapter("CBZ exceeds the member count or total size limit")
             names = set()
-            has_tiff = False
+            unsupported = set()
             remaining_pixels = MAX_CHAPTER_PIXELS
             for member in members:
                 name = member.orig_filename
@@ -341,12 +371,12 @@ def _cbz(title: _Directory, entry: Entry) -> tuple[str, str]:
                 if len(data) != member.file_size:
                     raise InvalidChapter("CBZ image size does not match ZIP metadata")
                 with io.BytesIO(data) as image:
-                    pixels = _check_image(image, remaining_pixels)
-                if pixels is None:
-                    has_tiff = True
+                    checked = _check_image(image, remaining_pixels)
+                if isinstance(checked, str):
+                    unsupported.add(checked)
                 else:
-                    remaining_pixels -= pixels
-            return _check_pages(list(names), entry.pages, has_tiff=has_tiff)
+                    remaining_pixels -= checked
+            return _check_pages(list(names), entry.pages, unsupported)
 
 
 def _verify_entry(title: _Directory, entry: Entry) -> Result:

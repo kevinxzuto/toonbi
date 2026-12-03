@@ -215,8 +215,8 @@ count, and whether Pillow can decode JPEG, PNG, GIF, WebP, and BMP pages.
 It also checks CBZ member CRCs. Missing chapters or pages, including an empty
 but valid ZIP, and page-count mismatches are `incomplete`. Unreadable
 images or archives, unsafe file types, and data above verification limits
-are `corrupt` (not verified). TIFF pages are recognized by their signature
-(even when named `.jpg`) but not decoded. Chapters containing them are
+are `corrupt` (not verified). TIFF and AVIF pages are recognized by their
+headers (even when named `.jpg`) but not decoded. Chapters containing them are
 `unsupported` unless another problem is found first. PDF contents are also
 `unsupported`; inspect them separately. Fix the reported issue or re-download
 the affected chapter with `wt download <title_id> --eps <chapter> --overwrite`
