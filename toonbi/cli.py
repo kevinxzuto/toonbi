@@ -702,19 +702,18 @@ def cmd_download(args: argparse.Namespace, ctx: Ctx) -> int:
                 "episodes": results,
             }
         )
-        return 0
-
-    ctx.console.print(
-        f"[bold]{webtoon.title}[/] → {out} "
-        f"[dim]({fmt}, {workers} workers)[/]"
-    )
-    for status in ("downloaded", "exists", "skipped", "failed"):
-        if counts.get(status):
-            color = {"downloaded": "green", "exists": "dim", "skipped": "yellow", "failed": "red"}[status]
-            ctx.console.print(f"  [{color}]{status}[/]: {counts[status]}")
-    for res in results:
-        if res["status"] in ("skipped", "failed") and res["reason"]:
-            ctx.console.print(f"  [yellow]#{res['no']}[/] {res['reason']}", highlight=False)
+    else:
+        ctx.console.print(
+            f"[bold]{webtoon.title}[/] → {out} "
+            f"[dim]({fmt}, {workers} workers)[/]"
+        )
+        for status in ("downloaded", "exists", "skipped", "failed"):
+            if counts.get(status):
+                color = {"downloaded": "green", "exists": "dim", "skipped": "yellow", "failed": "red"}[status]
+                ctx.console.print(f"  [{color}]{status}[/]: {counts[status]}")
+        for res in results:
+            if res["status"] in ("skipped", "failed") and res["reason"]:
+                ctx.console.print(f"  [yellow]#{res['no']}[/] {res['reason']}", highlight=False)
     return 0 if not counts.get("failed") else 1
 
 
